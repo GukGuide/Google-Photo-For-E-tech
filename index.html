@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Album Hub - Private Photo Gallery</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- React & Babel -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Anuphan:wght@100..700&display=swap');
+        body { font-family: 'Anuphan', sans-serif; }
+        .loading-shimmer {
+            background: linear-gradient(90deg, #f0f2f5 25%, #e0e4e8 50%, #f0f2f5 75%);
+            background-size: 200% 100%;
+            animation: shimmer 1.5s infinite;
+        }
+        @keyframes shimmer {
+            0% { background-position: 200% 0; }
+            100% { background-position: -200% 0; }
+        }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc, query } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+
+        // === การตั้งค่า FIREBASE ===
+        // ระบบจะพยายามดึงค่าจาก Environment อัตโนมัติ (สำหรับการรันใน Preview)
+        // แต่ถ้าคุณนำไปใช้บน GitHub ให้แก้ค่าในส่วนของ 'else' ด้านล่างนี้ครับ
+        let firebaseConfig;
+        try {
+            if (typeof __firebase_config !== 'undefined') {
+                firebaseConfig = JSON.parse(__firebase_config);
+            } else {
+                throw new Error("No environment config");
+            }
+        } catch (e) {
+            firebaseConfig = {
+                apiKey: "YOUR_API_KEY", // <--- นำ API Key จาก Firebase Console มาใส่ที่นี่
+                authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
+                projectId: "YOUR_PROJECT_ID",
+                storageBucket: "YOUR_PROJECT_ID.appspot.com",
+                messagingSenderId: "YOUR_SENDER_ID",
+                appId: "YOUR_APP_ID"
+            };
+        }
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : "my-album-app-v4";
+        const ADMIN_PASSWORD = "admin123";
+
+        // เริ่มต้น Firebase
+        let app, auth, db;
+        try {
+            app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+        } catch (error) {
+            console.error("Firebase init error:", error);
+        }
+
+        function App() {
+            const [user, setUser] = React.useState(null);
+            const [albums, setAlbums] = React.useState([]);
+            const [searchQuery, setSearchQuery] = React.useState('');
+            const [currentPage, setCurrentPage] = React.useState('home'); 
+            const [isAdminAuthenticated, setIsAdminAuthenticated] = React.useState(false);
+            const [isModalOpen, setIsModalOpen] = React.useState(false);
+            const [isLoading, setIsLoading] = React.useState(true);
+            const [isFetchingCover, setIsFetchingCover] = React.useState(false);
+            const [newAlbum, setNewAlbum] = React.useState({ name: '', url: '', coverUrl: '' });
+            const [statusMsg, setStatusMsg] = React.useState({ type: '', text: '' });
+            const [passInput, setPassInput] = React.useState('');
+
+            // จัดการ Authentication
+            React.useEffect(() => {
+                if (!auth) return;
+                const initAuth = async () => {
+                    try {
+                        await signInAnonymously(auth);
+                    } catch (error) { 
+                        console.error("Auth Error:", error);
+                        showStatus('error', 'ไม่สามารถเชื่อมต่อระบบสมาชิกได้ (ตรวจสอบ API Key)');
+                    }
+                };
+                initAuth();
+                const unsubscribe = onAuthStateChanged(auth, setUser);
+                return () => unsubscribe();
+            }, []);
+
+            // ดึงข้อมูลอัลบั้มแบบ Real-time
+            React.useEffect(() => {
+                if (!user || !db) return;
+                const albumsRef = collection(db, 'artifacts', appId, 'public', 'data', 'albums');
+                const unsubscribe = onSnapshot(query(albumsRef), 
+                    (snapshot) => {
+                        setAlbums(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+                        setIsLoading(false);
+                    }, 
+                    (error) => {
+                        console.error("Firestore Error:", error);
+                        setIsLoading(false);
+                    }
+                );
+                return () => unsubscribe();
+            }, [user]);
+
+            const showStatus = (type, text) => {
+                setStatusMsg({ type, text });
+                setTimeout(() => setStatusMsg({ type: '', text: '' }), 3000);
+            };
+
+            const handleFetchCover = async () => {
+                if (!newAlbum.url || !newAlbum.url.includes('photos.app.goo.gl')) {
+                    showStatus('error', 'กรุณาใส่ลิงก์ Google Photos ที่ถูกต้อง');
+                    return;
+                }
+                setIsFetchingCover(true);
+                try {
+                    const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(newAlbum.url)}&ts=${Date.now()}`;
+                    const response = await fetch(proxyUrl);
+                    const data = await response.json();
+                    const html = data.contents;
+                    
+                    const ogImageMatch = html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i) ||
+                                         html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:image["']/i);
+                    const ogTitleMatch = html.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+
+                    if (ogImageMatch && ogImageMatch[1]) {
+                        setNewAlbum(prev => ({ 
+                            ...prev, 
+                            coverUrl: ogImageMatch[1],
+                            name: prev.name || (ogTitleMatch ? ogTitleMatch[1].replace(" - Google Photos", "") : "")
+                        }));
+                        showStatus('success', 'ดึงรูปปกสำเร็จ ✨');
+                    } else {
+                        showStatus('error', 'ไม่พบรูปปก (อัลบั้มต้องตั้งค่าให้คนมีลิงก์เข้าถึงได้)');
+                    }
+                } catch (error) {
+                    showStatus('error', 'ระบบขัดข้องในการดึงรูป');
+                } finally {
+                    setIsFetchingCover(false);
+                }
+            };
+
+            const handleAddAlbum = async (e) => {
+                e.preventDefault();
+                if (!newAlbum.name || !newAlbum.url || !newAlbum.coverUrl) {
+                    return showStatus('error', 'กรุณากรอกข้อมูลให้ครบถ้วน');
+                }
+                try {
+                    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'albums'), {
+                        ...newAlbum,
+                        createdAt: new Date().toISOString(),
+                    });
+                    setNewAlbum({ name: '', url: '', coverUrl: '' });
+                    setIsModalOpen(false);
+                    showStatus('success', 'บันทึกเรียบร้อย');
+                } catch (e) { showStatus('error', 'บันทึกไม่สำเร็จ'); }
+            };
+
+            const filteredAlbums = React.useMemo(() => {
+                return albums.filter(album => 
+                    album.name.toLowerCase().includes(searchQuery.toLowerCase())
+                ).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+            }, [albums, searchQuery]);
+
+            // อัปเดต Icon ทุกครั้งที่ Render
+            React.useEffect(() => {
+                if (window.lucide) lucide.createIcons();
+            });
+
+            if (isLoading) return (
+                <div className="min-h-screen flex items-center justify-center bg-slate-50">
+                    <div className="flex flex-col items-center gap-4">
+                        <div className="animate-spin text-blue-600">
+                            <i data-lucide="loader-2" className="w-12 h-12"></i>
+                        </div>
+                        <p className="font-bold text-slate-400">กำลังโหลดคลังภาพ...</p>
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="min-h-screen pb-20">
+                    {/* Header */}
+                    <header className="bg-white/95 backdrop-blur-md sticky top-0 z-40 border-b border-slate-100 px-4 py-4 shadow-sm">
+                        <div className="max-w-6xl mx-auto flex justify-between items-center">
+                            <div className="flex items-center gap-2 cursor-pointer" onClick={() => setCurrentPage('home')}>
+                                <div className="bg-blue-600 p-2 rounded-xl text-white shadow-lg shadow-blue-100">
+                                    <i data-lucide="image" className="w-5 h-5"></i>
+                                </div>
+                                <h1 className="text-xl font-black bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600">
+                                    ALBUM HUB
+                                </h1>
+                            </div>
+                            <nav className="flex items-center gap-2">
+                                <button 
+                                    onClick={() => setCurrentPage(currentPage === 'home' ? 'admin' : 'home')}
+                                    className="flex items-center gap-2 text-slate-500 hover:text-blue-600 font-bold text-sm bg-slate-50 border border-slate-200 px-4 py-2 rounded-full transition-all"
+                                >
+                                    {currentPage === 'home' ? <i data-lucide="lock" className="w-4 h-4"></i> : <i data-lucide="globe" className="w-4 h-4"></i>}
+                                    {currentPage === 'home' ? 'แอดมิน' : 'หน้าหลัก'}
+                                </button>
+                            </nav>
+                        </div>
+                    </header>
+
+                    {currentPage === 'home' ? (
+                        <div className="animate-in fade-in duration-700">
+                            {/* Hero Search */}
+                            <div className="max-w-4xl mx-auto text-center py-16 px-4">
+                                <h2 className="text-4xl md:text-6xl font-black text-slate-800 mb-6 tracking-tighter uppercase">Memory Gallery</h2>
+                                <p className="text-slate-400 mb-10 font-medium">สืบค้นอัลบั้มภาพความทรงจำที่จัดเก็บไว้ในที่เดียว</p>
+                                <div className="relative group max-w-xl mx-auto">
+                                    <div className="absolute left-6 top-1/2 -translate-y-1/2 text-slate-300 group-focus-within:text-blue-500 transition-colors">
+                                        <i data-lucide="search" className="w-6 h-6"></i>
+                                    </div>
+                                    <input 
+                                        type="text" 
+                                        placeholder="ค้นหาชื่ออัลบั้ม..." 
+                                        className="w-full pl-16 pr-8 py-5 rounded-[2.5rem] bg-white border border-slate-200 focus:ring-8 focus:ring-blue-500/5 focus:border-blue-500 outline-none transition-all text-xl shadow-2xl shadow-slate-200/50 font-medium"
+                                        value={searchQuery}
+                                        onChange={(e) => setSearchQuery(e.target.value)}
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Grid List */}
+                            <div className="max-w-7xl mx-auto px-4">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-10">
+                                    {filteredAlbums.map(album => (
+                                        <div key={album.id} className="group bg-white rounded-[2.5rem] overflow-hidden border border-slate-100 shadow-sm hover:shadow-2xl hover:-translate-y-3 transition-all duration-500">
+                                            <div className="aspect-[4/3] relative bg-slate-100 overflow-hidden">
+                                                <img 
+                                                    src={album.coverUrl} 
+                                                    className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-1000" 
+                                                    alt={album.name}
+                                                    loading="lazy"
+                                                    onError={(e) => { e.target.src = 'https://via.placeholder.com/400x300?text=Private+Album'; }}
+                                                />
+                                                <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent opacity-80 group-hover:opacity-60 transition-opacity" />
+                                                <div className="absolute bottom-6 left-6 right-6">
+                                                    <h3 className="font-bold text-white text-xl line-clamp-2 leading-tight drop-shadow-xl">{album.name}</h3>
+                                                </div>
+                                            </div>
+                                            <div className="p-6">
+                                                <a href={album.url} target="_blank" rel="noopener noreferrer" className="w-full flex items-center justify-center gap-2 bg-slate-900 text-white hover:bg-blue-600 py-4 rounded-2xl font-black transition-all shadow-xl shadow-slate-200">
+                                                    <i data-lucide="external-link" className="w-4 h-4"></i>
+                                                    เปิดดูอัลบั้ม
+                                                </a>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                                {filteredAlbums.length === 0 && (
+                                    <div className="text-center py-24 bg-white rounded-[3rem] border border-dashed border-slate-200">
+                                        <i data-lucide="search-x" className="w-16 h-16 mx-auto mb-4 text-slate-200"></i>
+                                        <p className="text-slate-400 text-lg font-bold uppercase tracking-widest">ไม่พบอัลบั้มที่คุณต้องการ</p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    ) : (
+                        isAdminAuthenticated ? (
+                            <div className="max-w-5xl mx-auto px-4 py-12 animate-in slide-in-from-right-10 duration-500">
+                                <div className="flex flex-col sm:flex-row justify-between items-center mb-10 gap-4">
+                                    <h2 className="text-3xl font-black text-slate-800 tracking-tight flex items-center gap-3 italic">
+                                        <i data-lucide="settings" className="w-8 h-8 text-blue-600"></i>
+                                        DASHBOARD
+                                    </h2>
+                                    <div className="flex gap-2">
+                                        <button onClick={() => setIsModalOpen(true)} className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-8 py-4 rounded-2xl font-black shadow-xl shadow-blue-100 transition-all active:scale-95">
+                                            <i data-lucide="plus" className="w-5 h-5"></i>
+                                            เพิ่มอัลบั้ม
+                                        </button>
+                                        <button onClick={() => setIsAdminAuthenticated(false)} className="p-4 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-2xl transition-all">
+                                            <i data-lucide="log-out" className="w-5 h-5"></i>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div className="bg-white rounded-[2.5rem] border border-slate-100 shadow-sm overflow-hidden">
+                                    <table className="w-full text-left">
+                                        <thead className="bg-slate-50/50 border-b border-slate-100">
+                                            <tr>
+                                                <th className="px-8 py-6 text-xs font-black text-slate-400 uppercase tracking-widest">อัลบั้ม</th>
+                                                <th className="px-8 py-6 text-xs font-black text-slate-400 uppercase tracking-widest text-right">จัดการ</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-50">
+                                            {albums.map(album => (
+                                                <tr key={album.id} className="hover:bg-slate-50/30 transition-colors">
+                                                    <td className="px-8 py-6">
+                                                        <div className="flex items-center gap-6">
+                                                            <img src={album.coverUrl} className="w-20 h-14 rounded-2xl object-cover bg-slate-100 border border-slate-100 shadow-sm" />
+                                                            <div className="flex flex-col">
+                                                                <span className="font-black text-slate-700 text-lg leading-tight mb-1">{album.name}</span>
+                                                                <span className="text-[10px] font-bold text-slate-300 uppercase tracking-tighter">ID: {album.id}</span>
+                                                            </div>
+                                                        </div>
+                                                    </td>
+                                                    <td className="px-8 py-6 text-right">
+                                                        <button 
+                                                            onClick={async () => {
+                                                                if(confirm('คุณต้องการลบอัลบั้มนี้อย่างถาวรใช่หรือไม่?')) {
+                                                                    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'albums', album.id));
+                                                                    showStatus('success', 'ลบสำเร็จ');
+                                                                }
+                                                            }}
+                                                            className="p-4 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-2xl transition-all"
+                                                        >
+                                                            <i data-lucide="trash-2" className="w-6 h-6"></i>
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="min-h-[70vh] flex items-center justify-center p-4">
+                                <div className="bg-white p-12 rounded-[3.5rem] shadow-2xl border border-slate-100 w-full max-w-md text-center">
+                                    <div className="bg-blue-50 w-28 h-28 rounded-[2.5rem] flex items-center justify-center mx-auto mb-10 text-blue-600 shadow-inner">
+                                        <i data-lucide="shield-check" className="w-14 h-14"></i>
+                                    </div>
+                                    <h2 className="text-3xl font-black mb-10 text-slate-800 uppercase tracking-widest">Admin Access</h2>
+                                    <form onSubmit={(e) => {
+                                        e.preventDefault();
+                                        if(passInput === ADMIN_PASSWORD) {
+                                            setIsAdminAuthenticated(true);
+                                            showStatus('success', 'เข้าสู่ระบบสำเร็จ');
+                                        } else {
+                                            showStatus('error', 'รหัสผ่านไม่ถูกต้อง');
+                                        }
+                                    }} className="space-y-6">
+                                        <input 
+                                            type="password" autoFocus
+                                            className="w-full px-8 py-6 rounded-3xl bg-slate-50 border border-slate-200 focus:ring-8 focus:ring-blue-500/5 outline-none text-center text-3xl tracking-[0.5em] transition-all font-black border-2 focus:border-blue-500"
+                                            placeholder="••••"
+                                            value={passInput}
+                                            onChange={(e) => setPassInput(e.target.value)}
+                                        />
+                                        <button className="w-full bg-slate-900 hover:bg-black text-white py-6 rounded-3xl font-black text-xl shadow-2xl transition-all active:scale-95 uppercase tracking-widest">
+                                            Login
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+                        )
+                    )}
+
+                    {/* Modal สำหรับเพิ่มอัลบั้ม */}
+                    {isModalOpen && (
+                        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+                            <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-md animate-in fade-in" onClick={() => setIsModalOpen(false)} />
+                            <div className="relative bg-white w-full max-w-xl rounded-[3rem] shadow-2xl overflow-hidden p-10 animate-in zoom-in duration-300">
+                                <div className="flex justify-between items-center mb-10">
+                                    <h2 className="text-2xl font-black uppercase tracking-tighter italic">Create New Album</h2>
+                                    <button onClick={() => setIsModalOpen(false)} className="text-slate-300 hover:text-slate-600 p-2 hover:bg-slate-50 rounded-full transition-all">
+                                        <i data-lucide="x" className="w-8 h-8"></i>
+                                    </button>
+                                </div>
+                                <form onSubmit={handleAddAlbum} className="space-y-8">
+                                    <div>
+                                        <label className="block text-[10px] font-black text-slate-400 uppercase ml-1 mb-2 tracking-[0.2em]">ชื่ออัลบั้ม</label>
+                                        <input 
+                                            type="text" required placeholder="ระบุชื่อที่คุณต้องการ..."
+                                            className="w-full px-6 py-5 rounded-2xl bg-slate-50 border-2 border-slate-100 outline-none font-bold text-xl focus:border-blue-500 focus:bg-white transition-all"
+                                            value={newAlbum.name}
+                                            onChange={(e) => setNewAlbum({...newAlbum, name: e.target.value})}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-[10px] font-black text-slate-400 uppercase ml-1 mb-2 tracking-[0.2em]">ลิงก์ Google Photos</label>
+                                        <div className="flex gap-3">
+                                            <div className="relative flex-1">
+                                                <div className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300">
+                                                    <i data-lucide="link" className="w-5 h-5"></i>
+                                                </div>
+                                                <input 
+                                                    type="url" required placeholder="https://photos.app.goo.gl/..."
+                                                    className="w-full pl-12 pr-4 py-5 rounded-2xl bg-slate-50 border-2 border-slate-100 outline-none focus:border-blue-500 focus:bg-white transition-all font-medium"
+                                                    value={newAlbum.url}
+                                                    onChange={(e) => setNewAlbum({...newAlbum, url: e.target.value})}
+                                                />
+                                            </div>
+                                            <button 
+                                                type="button"
+                                                onClick={handleFetchCover}
+                                                disabled={isFetchingCover}
+                                                className="bg-blue-600 hover:bg-blue-700 text-white p-5 rounded-2xl shadow-xl shadow-blue-100 transition-all active:scale-95 disabled:opacity-50"
+                                            >
+                                                {isFetchingCover ? <i data-lucide="refresh-cw" className="animate-spin w-7 h-7"></i> : <i data-lucide="image-plus" className="w-7 h-7"></i>}
+                                            </button>
+                                        </div>
+                                    </div>
+                                    {newAlbum.coverUrl && (
+                                        <div className="bg-slate-50 p-6 rounded-[2rem] border-2 border-blue-50 relative group">
+                                            <img src={newAlbum.coverUrl} className="w-full aspect-video object-cover rounded-2xl shadow-md" />
+                                            <div className="absolute inset-0 bg-blue-600/10 opacity-0 group-hover:opacity-100 transition-opacity rounded-2xl pointer-events-none" />
+                                        </div>
+                                    )}
+                                    <button type="submit" className="w-full bg-slate-900 hover:bg-black text-white py-6 rounded-[2rem] font-black text-xl shadow-2xl transition-all uppercase tracking-[0.2em] mt-4">
+                                        บันทึกอัลบั้ม
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* แจ้งเตือนสถานะ (Toast) */}
+                    {statusMsg.text && (
+                        <div className={`fixed bottom-10 left-1/2 -translate-x-1/2 px-10 py-5 rounded-[2rem] shadow-2xl z-[100] font-black flex items-center gap-4 animate-in slide-in-from-bottom-10 duration-300 border-b-4 ${
+                            statusMsg.type === 'success' ? 'bg-slate-900 text-white border-green-500' : 'bg-red-600 text-white border-red-800'
+                        }`}>
+                            <i data-lucide={statusMsg.type === 'success' ? 'check-circle' : 'alert-circle'} className="w-6 h-6"></i>
+                            {statusMsg.text}
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
